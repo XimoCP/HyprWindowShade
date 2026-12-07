@@ -289,15 +289,6 @@ CompiledShader* getOrCompileShader(const std::string& shaderPath) {
     entry.shader->createProgram(Render::GL::g_pHyprOpenGL->m_shaders->TEXVERTSRC320, shaderCode, true, true);
 
     const GLuint prog = entry.shader->program();
-    // Window-pass shaders may declare the theme palette too (Umbriel's paired
-    // window overlays read the same stops the border effect sees), and the
-    // border geometry uniforms: paired overlays mirror the border's ring, so
-    // they need the same corner radius Hyprland is about to round with.
-    entry.paletteCountLoc = glGetUniformLocation(prog, "umbriel_palette_count");
-    entry.paletteLoc      = glGetUniformLocation(prog, "umbriel_palette");
-    entry.holeLoc         = glGetUniformLocation(prog, "umbriel_border_hole");
-    entry.radiusLoc       = glGetUniformLocation(prog, "umbriel_border_radius");
-    entry.cornerRadiusLoc = glGetUniformLocation(prog, "umbriel_corner_radius");
     if (prog == 0) {
         std::string log = captureFragmentLog(shaderCode);
         std::string msg = "[HyprWindowShade] Shader Compile FAILED: " + shaderPath;
@@ -317,6 +308,15 @@ CompiledShader* getOrCompileShader(const std::string& shaderPath) {
     // Cache uniform locations once; -1 means "not present in this shader".
     entry.timeLoc         = glGetUniformLocation(prog, "time");
     entry.alphaLoc        = glGetUniformLocation(prog, "plugin_alpha");
+    // Window-pass shaders may declare the theme palette too (Umbriel's paired
+    // window overlays read the same stops the border effect sees), and the
+    // border geometry uniforms: paired overlays mirror the border's ring, so
+    // they need the same corner radius Hyprland is about to round with.
+    entry.paletteCountLoc = glGetUniformLocation(prog, "umbriel_palette_count");
+    entry.paletteLoc      = glGetUniformLocation(prog, "umbriel_palette");
+    entry.holeLoc         = glGetUniformLocation(prog, "umbriel_border_hole");
+    entry.radiusLoc       = glGetUniformLocation(prog, "umbriel_border_radius");
+    entry.cornerRadiusLoc = glGetUniformLocation(prog, "umbriel_corner_radius");
     entry.resolutionLoc   = glGetUniformLocation(prog, "resolution");
     entry.surfaceSizeLoc  = glGetUniformLocation(prog, "surface_size");
     entry.mouseLoc        = glGetUniformLocation(prog, "mouse");
@@ -422,23 +422,25 @@ bool declaredAnimTiming(const std::string& shaderPath, float& duration, bool& ov
 // the number and GLSL ES cannot carry it in a uniform initializer.
 static const std::regex BORDER_RE(R"(//[ \t]*@border[ \t]+([0-9]*\.?[0-9]+))");
 
-static int parseDeclaredBorderWidth(const std::string& shaderPath) {
+// Reads `shaderPath` and returns the integer after the first match of `re`,
+// or 0 when the file, the directive or a positive value is missing.
+static int parseDeclaredPx(const std::string& shaderPath, const std::regex& re) {
     std::ifstream shaderFile(shaderPath);
     if (!shaderFile.is_open()) return 0;
     std::stringstream buffer;
     buffer << shaderFile.rdbuf();
     const std::string src = buffer.str();
     std::smatch m;
-    if (!std::regex_search(src, m, BORDER_RE)) return 0;
+    if (!std::regex_search(src, m, re)) return 0;
     try {
-        const int w = std::round(std::stof(m[1].str()));
-        return w > 0 ? w : 0;
+        const int v = std::round(std::stof(m[1].str()));
+        return v > 0 ? v : 0;
     } catch (...) {}
     return 0;
 }
 
 int declaredBorderWidth(const std::string& shaderPath) {
-    return parseDeclaredBorderWidth(shaderPath);
+    return parseDeclaredPx(shaderPath, BORDER_RE);
 }
 
 // An effect can ask for paint space BEYOND the ring, in px:
@@ -448,27 +450,13 @@ int declaredBorderWidth(const std::string& shaderPath) {
 // Umbriel's model (border_rect.h): the effect declares transparent padding and
 // the canvas grows to `thickness + margin + padding` while the LAYOUT keeps
 // budgeting only the border width — the padding paints over the existing gap
-// space. Same here: the hook expands the canvas by this amount and damages it,
-// without touching layout or gaps.
+// space. Same here: the hook expands the canvas by this many LOGICAL px (scaled
+// to the monitor like border_size is) and damages it, without touching layout
+// or gaps.
 static const std::regex PADDING_RE(R"(//[ \t]*@padding[ \t]+([0-9]*\.?[0-9]+))");
 
-static int parseDeclaredBorderPadding(const std::string& shaderPath) {
-    std::ifstream shaderFile(shaderPath);
-    if (!shaderFile.is_open()) return 0;
-    std::stringstream buffer;
-    buffer << shaderFile.rdbuf();
-    const std::string src = buffer.str();
-    std::smatch m;
-    if (!std::regex_search(src, m, PADDING_RE)) return 0;
-    try {
-        const int p = std::round(std::stof(m[1].str()));
-        return p > 0 ? p : 0;
-    } catch (...) {}
-    return 0;
-}
-
 int declaredBorderPadding(const std::string& shaderPath) {
-    return parseDeclaredBorderPadding(shaderPath);
+    return parseDeclaredPx(shaderPath, PADDING_RE);
 }
 
 // --- BORDER SHADER COMPILATION (Umbriel-style ring pass) ---
@@ -482,9 +470,10 @@ int declaredBorderPadding(const std::string& shaderPath) {
 // The wrapper provides everything Umbriel's compositor provides: umbriel_size,
 // umbriel_scale, umbriel_time, umbriel_border_hole, umbriel_border_radius, the
 // umbriel_border_distance() rounded-box SDF, and the hole cut with one buffer
-// pixel of AA — Umbriel's kBorderSuffix, ported verbatim. umbriel_palette_count
-// reads 0 so `theme_color` guards pass; umbriel_expand is fixed at 0 because
-// this canvas is already the ring itself.
+// pixel of AA — Umbriel's kBorderSuffix, ported verbatim. umbriel_palette holds
+// the four theme stops (palette file or built-in fallback) and
+// umbriel_palette_count is always 4; umbriel_expand is the declared
+// `// @padding`, normalised to the canvas.
 //
 // Compiled and cached alongside window shaders under the "border:" key prefix:
 // the cache, hot-reload and failure handling are identical, and a border shader
@@ -500,17 +489,16 @@ uniform float umbriel_scale;         // monitor scale
 uniform vec4  umbriel_border_hole;   // window rect inside the canvas, normalised
 uniform vec4  umbriel_border_radius; // per-corner radii, logical px (tl, tr, br, bl)
 uniform vec2  umbriel_expand;        // declared effect padding, normalised to the canvas
-uniform int   umbriel_palette_count; // 0 — theme palettes not supported here
+uniform int   umbriel_palette_count; // theme stops bound in umbriel_palette (4)
 uniform float plugin_alpha;          // window opacity
 uniform float time;                  // seconds since plugin load; drives redraw
 uniform float seed;                  // per-window random seed
 
 #define umbriel_time time
 #define surface_size umbriel_size
-// Theme palettes are not available in this pass: count reads 0 and
-// umbriel_palette_at returns a neutral ice-white so effects that sample the
-// palette without a guard (e.g. dual-orbit) stay visible. Guarding effects
-// check umbriel_palette_count first and never reach this.
+// Theme palette: four stops in Umbriel's order (accent_primary,
+// accent_secondary, warning, error), from the palette file or the built-in
+// fallback. The count <= 0 branch only runs if the plugin did not bind it.
 uniform vec4 umbriel_palette[4];
 vec4 umbriel_palette_at(float t) {
     if (umbriel_palette_count <= 0) return vec4(0.07, 0.12, 0.19, 1.0);
@@ -634,12 +622,10 @@ CompiledShader* getOrCompileBorderShader(const std::string& shaderPath) {
         return nullptr;
     }
 
-    // umbriel_palette: a fixed 4-stop ice-white ramp, so palette-sampling
-    // effects get something visible; effects that guard on the count ignore it.
     entry.paletteCountLoc = glGetUniformLocation(prog, "umbriel_palette_count");
     entry.paletteLoc      = glGetUniformLocation(prog, "umbriel_palette");
     entry.expandLoc       = glGetUniformLocation(prog, "umbriel_expand");
-    entry.paddingPx       = parseDeclaredBorderPadding(shaderPath);
+    entry.paddingPx       = declaredBorderPadding(shaderPath);
     entry.timeLoc         = glGetUniformLocation(prog, "time");
     entry.seedLoc         = glGetUniformLocation(prog, "seed");
     entry.alphaLoc        = glGetUniformLocation(prog, "plugin_alpha");

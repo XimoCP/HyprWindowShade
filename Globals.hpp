@@ -161,7 +161,7 @@ extern std::unordered_map<Desktop::View::CWindow*, WindowShaderState> g_mWindowR
 // define `rand`/`noise`/the Ashima `mod289` boilerplate, and the combined
 // program would fail to link — unusable for shaders users download rather than
 // write. Separate programs compose without touching the source at all.
-inline constexpr int MAX_SHADER_STAGES = 7; // class + rule base + manual + geometry + focus + fullscreen + anim
+inline constexpr int MAX_SHADER_STAGES = 8; // class + rule base + active overlay + manual + geometry + focus + fullscreen + anim
 
 // Ping-pong render targets for the intermediate stages, keyed by texture size.
 // An intermediate result is consumed by the very next stage in the same draw
@@ -424,11 +424,11 @@ struct CompiledShader {
     GLint     holeLoc         = -1; // vec4: window rect inside the ring, normalised
     GLint     radiusLoc       = -1; // vec4: per-corner radii, logical px
     GLint     scaleLoc        = -1; // float: monitor scale
-    GLint     paletteCountLoc = -1; // int: theme palette count, 0 for now
-    GLint     paletteLoc      = -1; // vec4[4]: fallback palette stops
+    GLint     paletteCountLoc = -1; // int: theme palette stop count (always 4)
+    GLint     paletteLoc      = -1; // vec4[4]: theme palette stops (file or fallback)
     GLint     cornerRadiusLoc = -1; // vec4: per-corner rounding for window shaders that declare umbriel_corner_radius
     GLint     expandLoc       = -1; // vec2: declared padding, normalised to the canvas
-    int       paddingPx       = 0;  // declared `// @padding <px>` beyond the ring
+    int       paddingPx       = 0;  // declared `// @padding <px>` beyond the ring, logical px
     bool      usesTime        = false;
     // Seconds the one-shot animation should run for, declared in the shader as
     // `// @duration 0.35`. <0 means the shader didn't say.
@@ -467,27 +467,30 @@ extern std::map<std::string, std::string>          g_mWindowClassBorderShaderMap
 // Active-focus border shader: applies to whichever window currently has
 // focus (Umbriel's model — the effect follows focus). Empty = off.
 extern std::string                                g_sActiveBorderShader;
-// While an active-focus border shader is set, the native border is suppressed
-// for windows WITHOUT a border shader: their ring renders transparent (the
-// desktop shows through) instead of the native gradient, which read as a dark
-// band around every window. Cleared together with the mode.
-extern bool                                       g_bSuppressNativeBorder;
-extern std::string                                g_sActiveBorderShader;
+// general:border_size bookkeeping for the `// @border <px>` directive. The ring
+// is Hyprland's own border, so a shader that needs a wider one raises the
+// global value. g_iBorderSizeOverride is what the plugin wrote (0 = not
+// overriding); g_iUserBorderSize is the user's own value, restored when the
+// last border shader goes away. While overriding, windows WITHOUT a border
+// shader still draw their native ring at the user's width, not the plugin's.
+extern int                                        g_iBorderSizeOverride;
+extern int                                        g_iUserBorderSize;
 // Active-focus window (overlay) shader: same model as the active border
 // shader — the effect follows whichever window has focus, so a border preset
 // and its window overlay (Umbriel's paired kinds) teleport together. Empty
 // = off.
 extern std::string                                g_sActiveWindowShader;
 
-// Theme palette bridge: when ~/.config/hypr/shaders/umbriel/palette.txt exists
-// (4 lines of "r g b a" floats in 0..1), border shaders read it instead of the
-// built-in fallback — the same contract Umbriel has with its config palette.
-// A theme tool (hve) can write the file on theme changes.
+// Theme palette bridge: when $XDG_CONFIG_HOME/hypr/shaders/umbriel/palette.txt
+// exists (4 lines of "r g b a" floats in 0..1), shaders that declare
+// umbriel_palette read it instead of the built-in fallback — the same contract
+// Umbriel has with its config palette. A theme tool can rewrite it live.
 extern float                                      g_themePalette[16];
 extern bool                                       g_themePaletteLoaded;
 // (Re)reads the palette file into g_themePalette. Returns true when a valid
 // file was loaded (false = keep the built-in fallback).
 bool                                              loadThemePaletteFile();
+const std::string&                                themePalettePath();
 
 // Layer surfaces (bars, notifications, rofi/wofi) have no rule tags in v0.56, so
 // their animations are keyed by namespace like the rest of the layer API rather
@@ -529,10 +532,6 @@ extern CFunctionHook* g_pLayerFadeoutCreateHook;
 extern CFunctionHook* g_pLayerFadeoutDoneHook;
 extern CFunctionHook* g_pFadeoutRenderBoxHook;
 extern CFunctionHook* g_pLayerFadeoutRenderBoxHook;
-
-// While the active-focus mode is on, the native SHADOW is suppressed too: it
-// darkens the ring area and reads as the dark band behind the floating wave.
-extern CFunctionHook* g_pShadowHook;
 
 // --- ACTIVE RENDER CONTEXT ---
 // Set by hkGLDrawTex before delegating; consumed by hkUseShader during the call.
@@ -599,10 +598,9 @@ CompiledShader*                             getOrCompileBorderShader(const std::
 int                                         declaredBorderWidth(const std::string& shaderPath);
 int                                         declaredBorderPadding(const std::string& shaderPath);
 void                                        hkGLDrawTex(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory::CWeakPointer<CTexPassElement> element, const CRegion& damage);
+// Drops the border pass's per-window damage bookkeeping (window.destroy).
+void                                        forgetBorderWindow(Desktop::View::CWindow* rawWin);
 void                                        hkBorderDraw(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory::CWeakPointer<CBorderPassElement> element, const CRegion& damage);
-void                                        hkRoundedShadow(void* thisptr, Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range,
-                                                            const Config::CGradientValueData& grad1, const Config::CGradientValueData& grad2, float lerp, float a,
-                                                            const Render::SWindowRenderPresentation& presentation);
 Hyprutils::Memory::CWeakPointer<CShader>    hkUseShader(CHyprOpenGLImpl* thisptr, Hyprutils::Memory::CWeakPointer<CShader> prog);
 void                                        applyShaderRulesSafe(PHLWINDOW pWindow);
 void                                        latchTransformFlavour(Desktop::View::CWindow* raw, uint8_t flavour);

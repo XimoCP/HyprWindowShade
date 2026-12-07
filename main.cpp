@@ -3,8 +3,7 @@
 // Hyprland (v0.57) links liblua.so.5.5 and /usr/include/lua.h is 5.5; symbols
 // resolve from the host process at dlopen, so we don't link -llua ourselves.
 #include <lua.hpp>
-
-using Config::CCssGapData;
+#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 
 // --- DEFINE EXTERN VARIABLES ---
 HANDLE                                                PHANDLE = nullptr;
@@ -17,20 +16,31 @@ std::map<std::string, std::string>                    g_mWindowClassShaderMap;
 std::map<std::string, std::string>                    g_mWindowClassBorderShaderMap;
 std::string                                           g_sActiveBorderShader;
 std::string                                           g_sActiveWindowShader;
-bool                                                  g_bSuppressNativeBorder = false;
+int                                                   g_iBorderSizeOverride = 0;
+int                                                   g_iUserBorderSize     = 0;
 float                                                 g_themePalette[16] = {0.07f, 0.12f, 0.19f, 1.0f, 0.45f, 0.95f, 1.0f, 1.0f,
                                                                             0.25f, 0.70f, 0.95f, 1.0f, 0.60f, 0.92f, 1.0f, 1.0f};
 bool                                                  g_themePaletteLoaded = false;
 
+// Where the theme palette lives: $XDG_CONFIG_HOME (or ~/.config) +
+// /hypr/shaders/umbriel/palette.txt. Resolved once; empty if neither is set.
+const std::string& themePalettePath() {
+    static const std::string path = [] {
+        if (const char* xdg = getenv("XDG_CONFIG_HOME"); xdg && *xdg)
+            return std::string(xdg) + "/hypr/shaders/umbriel/palette.txt";
+        if (const char* home = getenv("HOME"); home && *home)
+            return std::string(home) + "/.config/hypr/shaders/umbriel/palette.txt";
+        return std::string();
+    }();
+    return path;
+}
+
 // (Re)reads the palette file into g_themePalette. 4 lines of "r g b a" floats
 // in 0..1; '#' comments and blank lines skipped. Returns true when a valid
-// file was loaded (false = keep the built-in fallback in g_themePalette).
+// file was loaded (false = keep what was bound before).
 bool loadThemePaletteFile() {
-    const char* home = getenv("HOME");
-    if (!home) return false;
-    static std::string path;
-    if (path.empty()) path = std::string(home) + "/.config/hypr/shaders/umbriel/palette.txt";
-    std::ifstream f(path);
+    if (themePalettePath().empty()) return false;
+    std::ifstream f(themePalettePath());
     if (!f.is_open()) return false;
     float pal[16];
     for (int i = 0; i < 4; ++i) {
@@ -53,7 +63,6 @@ bool loadThemePaletteFile() {
     g_themePaletteLoaded = true;
     return true;
 }
-CFunctionHook*                                        g_pShadowHook           = nullptr;
 std::map<std::string, CompiledShader>                 g_mCompiledCShaders;
 std::map<std::string, time_t>                         g_mFailedShaderMtimes;
 std::map<std::string, time_t>                         g_mDurationWarnedMtimes;
@@ -144,20 +153,8 @@ namespace shadeActions {
     //
     // Ring width: a border shader declares what it needs (`// @border <px>`)
     // because the ring is Hyprland's own general:border_size, a global config
-    // value with no per-shader equivalent. Applied on the first activation,
-    // restored when the LAST border assignment is cleared, so the plugin never
-    // fights a config tool that reapplies its own value — a config reload while
-    // the effect runs still resets it until the shader is applied again.
-
-    // Saved general:border_size while border shaders are active. The ring
-    // paints OVER the existing gap space — verified live: with the user's gaps
-    // (5) the ring renders complete on all four edges, the shared spacing
-    // between windows already leaves it room, and inactive windows keep their
-    // configured gaps untouched. So the plugin never writes gaps_in/gaps_out:
-    // spacing belongs to the user's config, with or without an effect. Saved
-    // once, restored on the last clear, re-asserted after config reloads.
-    static int           g_savedBorderSize = -1;
-    static bool          g_bBorderGeomSaved = false;
+    // value with no per-shader equivalent. syncBorderGeom below keeps it at the
+    // widest live declaration and hands the user's value back after the last.
 
     // Writes a runtime config table through the same path the user's own
     // `hyprctl dispatch 'hl.config({...})'` takes — but as a lua FUNCTION, so
@@ -173,58 +170,82 @@ namespace shadeActions {
         return sc<int>(*it->second);
     }
 
-    // Writes the target border_size for a ring of `need` px. Gaps are never
-    // written: the ring draws over the existing spacing, and inactive windows
-    // keep their configured gaps. Always writes: the call runs once per
-    // apply/reload, not per frame.
-    static void assertBorderGeom(int need) {
-        if (need <= 0 || !g_bBorderGeomSaved) return;
-        setRuntimeConfig(std::format("{{ general = {{ border_size = {} }} }}", need));
+    static void writeBorderSize(int px) {
+        setRuntimeConfig(std::format("{{ general = {{ border_size = {} }} }}", px));
     }
 
-    // Applies the declared ring width of `path` (0 = leave alone). border_size
-    // is saved once — a second shader never saves the plugin's own override as
-    // "the user's" — and nothing else is touched: the ring draws over the gap
-    // space between windows, so the layout and the user's spacing stay as
-    // configured.
-    static void applyBorderGeomFor(const std::string& path) {
-        const int need = declaredBorderWidth(path);
-        if (need <= 0) return;
-        if (!g_bBorderGeomSaved) {
-            g_savedBorderSize  = currentConfigInt("general:border_size");
-            g_bBorderGeomSaved = true;
-        }
-        assertBorderGeom(need);
-    }
-
-    // Restores the saved config values when no border shader assignment is
-    // left anywhere (active-focus, per-window or per-class).
-    static void restoreBorderGeomIfIdle() {
-        if (!g_bBorderGeomSaved) return;
-        if (!g_sActiveBorderShader.empty() || !g_mWindowBorderShaders.empty() || !g_mWindowClassBorderShaderMap.empty())
-            return;
-        setRuntimeConfig(std::format("{{ general = {{ border_size = {} }} }}", g_savedBorderSize));
-        g_bBorderGeomSaved = false;
-    }
-
-    // Config reloads re-apply the user's values; re-assert the widest declared
-    // ring while any border assignment survives the reload.
-    static void reassertBorderGeomAfterReload() {
-        if (!g_bBorderGeomSaved) return;
+    // Widest ring any live border assignment declares with `// @border <px>`.
+    static int neededBorderWidth() {
         int need = 0;
         if (!g_sActiveBorderShader.empty()) need = std::max(need, declaredBorderWidth(g_sActiveBorderShader));
         for (auto& [_, p] : g_mWindowBorderShaders) need = std::max(need, declaredBorderWidth(p));
         for (auto& [_, p] : g_mWindowClassBorderShaderMap) need = std::max(need, declaredBorderWidth(p));
-        if (need > 0) assertBorderGeom(need);
-        else restoreBorderGeomIfIdle();
+        return need;
     }
 
-    // PLUGIN_EXIT: the maps are being cleared either way, so restore the saved
-    // geometry unconditionally — the "assignments remain" guard must not fire.
-    static void restoreBorderGeomIfIdleOnExit() {
-        if (!g_bBorderGeomSaved) return;
-        setRuntimeConfig(std::format("{{ general = {{ border_size = {} }} }}", g_savedBorderSize));
-        g_bBorderGeomSaved = false;
+    // The one place general:border_size is written. While any border
+    // assignment declares a ring it is the widest of them; once none does, the
+    // user's own value goes back. The user's value is read when the override
+    // starts, so a second shader never saves the plugin's own number as
+    // "the user's". Gaps are never touched: the ring paints over the spacing.
+    // Windows without a border shader keep drawing their native ring at the
+    // user's width meanwhile (drawNativeBorder in Hooks.cpp).
+    static void syncBorderGeom(bool force = false) {
+        const int need = neededBorderWidth();
+        if (need <= 0) {
+            if (g_iBorderSizeOverride > 0) {
+                writeBorderSize(g_iUserBorderSize);
+                g_iBorderSizeOverride = 0;
+            }
+            return;
+        }
+        if (g_iBorderSizeOverride <= 0)
+            g_iUserBorderSize = currentConfigInt("general:border_size");
+        if (force || need != g_iBorderSizeOverride) {
+            g_iBorderSizeOverride = need;
+            writeBorderSize(need);
+        }
+    }
+
+    // A config reload re-applies the user's values: take the (possibly
+    // edited) border_size it put back as the user's, then re-assert the ring.
+    static void reassertBorderGeomAfterReload() {
+        if (g_iBorderSizeOverride > 0) {
+            const int cur = currentConfigInt("general:border_size");
+            if (cur == g_iBorderSizeOverride) {
+                syncBorderGeom(); // the reload left it alone
+                return;
+            }
+            g_iUserBorderSize = cur;
+        }
+        syncBorderGeom(true);
+    }
+
+    // PLUGIN_EXIT: hand the user's border_size back regardless of what is
+    // still assigned — the maps are about to be cleared anyway.
+    static void restoreBorderGeomOnExit() {
+        if (g_iBorderSizeOverride <= 0) return;
+        writeBorderSize(g_iUserBorderSize);
+        g_iBorderSizeOverride = 0;
+    }
+
+    // window.destroy can drop the last per-window assignment. The config write
+    // relayouts every window, so it waits for the next idle instead of running
+    // inside the destroy event.
+    static bool     g_bBorderSyncPending = false;
+    static uint64_t g_borderSyncSeq      = 0;
+    static void scheduleBorderSync() {
+        if (g_bBorderSyncPending) return;
+        g_bBorderSyncPending = true;
+        g_borderSyncSeq      = g_pEventLoopManager->doLater([] {
+            g_bBorderSyncPending = false;
+            syncBorderGeom();
+        });
+    }
+    static void cancelBorderSync() {
+        if (!g_bBorderSyncPending) return;
+        g_pEventLoopManager->removeDoLater(g_borderSyncSeq);
+        g_bBorderSyncPending = false;
     }
 
     static void toggleBorderShader(const std::string& path) {
@@ -234,24 +255,18 @@ namespace shadeActions {
         if (!pWindow) return;
 
         Desktop::View::CWindow* rawWin = pWindow.get();
-        if (path == "clear" || path == "none" || g_mWindowBorderShaders.find(rawWin) != g_mWindowBorderShaders.end()) {
+        if (path == "clear" || path == "none" || g_mWindowBorderShaders.find(rawWin) != g_mWindowBorderShaders.end())
             g_mWindowBorderShaders.erase(rawWin);
-            restoreBorderGeomIfIdle();
-        } else {
+        else
             g_mWindowBorderShaders[rawWin] = path;
-            applyBorderGeomFor(path);
-        }
+        syncBorderGeom();
         g_pHyprRenderer->damageWindow(pWindow);
     }
 
     static void setClassBorderShader(const std::string& cls, const std::string& path) {
-        if (path == "clear" || path == "none") {
-            g_mWindowClassBorderShaderMap.erase(cls);
-            restoreBorderGeomIfIdle();
-        } else {
-            g_mWindowClassBorderShaderMap[cls] = path;
-            applyBorderGeomFor(path);
-        }
+        if (path == "clear" || path == "none") g_mWindowClassBorderShaderMap.erase(cls);
+        else                                   g_mWindowClassBorderShaderMap[cls] = path;
+        syncBorderGeom();
 
         for (auto& w : Desktop::windowState()->windows())
             if (w && (w->metadata().initialAppID() == cls || w->metadata().appID() == cls))
@@ -260,19 +275,11 @@ namespace shadeActions {
 
     // Active-focus border shader: one path, applied to whichever window has
     // focus. Every window's ring can change (the effect moves with focus), so
-    // set/clear damages all monitors — the cheap, unambiguous version. While
-    // the mode is on, windows without their own border shader draw NO native
-    // border: their ring is transparent, matching the wavy silhouette.
+    // set/clear damages all monitors — the cheap, unambiguous version.
     static void setActiveBorderShader(const std::string& path) {
-        if (path == "clear" || path == "none") {
-            g_sActiveBorderShader.clear();
-            g_bSuppressNativeBorder = false;
-            restoreBorderGeomIfIdle();
-        } else {
-            g_sActiveBorderShader   = path;
-            g_bSuppressNativeBorder = true;
-            applyBorderGeomFor(path);
-        }
+        if (path == "clear" || path == "none") g_sActiveBorderShader.clear();
+        else                                   g_sActiveBorderShader = path;
+        syncBorderGeom();
         damageAllMonitors();
     }
 
@@ -457,26 +464,6 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         HyprlandAPI::addNotification(PHANDLE, "[HyprWindowShade] Border pass hook not found — bordershader: disabled.",
                                      CHyprColor(1.0f, 0.7f, 0.2f, 1.0f), 8000.0f);
 
-    // --- V0.57-border HOOK 2c: CHyprOpenGLImpl::renderRoundedShadow (long overload) ---
-    // Optional: without it shadows stay on while the active-focus mode runs.
-    auto methodsShadow = HyprlandAPI::findFunctionsByName(PHANDLE, "renderRoundedShadow");
-    for (auto& m : methodsShadow) {
-        // The two-gradient overload: `ESC_` marks the repeated CGradientValueData
-        // parameter that distinguishes it from the single-gradient wrapper.
-        if (m.signature.find("15CHyprOpenGLImpl19renderRoundedShadow") != std::string::npos &&
-            m.signature.find("CGradientValueDataESC_") != std::string::npos) {
-            void* shadowAddr = m.address;
-            if (shadowAddr) {
-                g_pShadowHook = HyprlandAPI::createFunctionHook(PHANDLE, shadowAddr, (void*)&hkRoundedShadow);
-                g_pShadowHook->hook();
-            }
-            break;
-        }
-    }
-    if (!g_pShadowHook)
-        HyprlandAPI::addNotification(PHANDLE, "[HyprWindowShade] Shadow hook not found — shadows stay on in focus-border mode.",
-                                     CHyprColor(1.0f, 0.7f, 0.2f, 1.0f), 8000.0f);
-
     // --- V0.56 HOOK 2: useShader ---
     auto methodsUse = HyprlandAPI::findFunctionsByName(PHANDLE, "useShader");
     void* useAddr = nullptr;
@@ -653,6 +640,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             latchOneShot(window.get(), ONESHOT_FOCUS);
             g_pHyprRenderer->damageWindow(window);
         }
+        // The active-focus effects move with focus: repaint both ends whether
+        // or not the windows have rules. Hyprland's own focus damage covers
+        // only the border band, not a window overlay or a padded canvas.
+        if (!g_sActiveWindowShader.empty() || !g_sActiveBorderShader.empty()) {
+            if (auto prev = g_lastActiveWindow.lock()) g_pHyprRenderer->damageWindow(prev);
+            if (window)                                g_pHyprRenderer->damageWindow(window);
+        }
         g_lastActiveWindow = window;
     }));
 
@@ -700,7 +694,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         Desktop::View::CWindow* rawWin = window.get();
         g_mWindowManualShaders.erase(rawWin);
         g_mWindowRuleShaders.erase(rawWin);
-        g_mWindowBorderShaders.erase(rawWin);
+        if (g_mWindowBorderShaders.erase(rawWin))
+            shadeActions::scheduleBorderSync(); // may have been the widest ring
+        forgetBorderWindow(rawWin);
         g_mWindowOpenTimes.erase(rawWin);
         g_mWindowMotion.erase(rawWin);
         g_mWindowOneShots.erase(rawWin);
@@ -719,13 +715,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     // Removed automatically on plugin unload (per PluginAPI.hpp), but PLUGIN_EXIT
     // calls removeLuaFunction defensively to keep teardown symmetric.
     // --- BORDER RING RE-ASSERT ON CONFIG RELOAD ---
-    // hve (or any config tool) owns the config and resets general:* on every
-    // reload, which collapses the ring the border shader declared with
-    // `// @border <px>`. User decision (odd/tasks/border-shader.md L5): the
-    // config tool applies its values and the shader re-declares its runtime
-    // need right after — so while any border assignment is active, the widest
-    // declared ring (and its gap compensation) is re-applied here, after the
-    // reload finished.
+    // A reload re-applies the user's general:border_size, which collapses the
+    // ring a border shader declared with `// @border <px>`. While any border
+    // assignment is live, the widest declared ring is re-applied right after.
     g_Listeners.push_back(Event::bus()->m_events.config.reloaded.listen([]() {
         shadeActions::reassertBorderGeomAfterReload();
         loadThemePaletteFile(); // a theme switch rewrites the palette file
@@ -755,8 +747,8 @@ APICALL EXPORT void PLUGIN_EXIT() {
 
     // Hand the ring geometry back before anything else: the mode's config
     // writes must not outlive the hooks that re-assert them.
-    shadeActions::restoreBorderGeomIfIdleOnExit();
-    g_bSuppressNativeBorder = false;
+    shadeActions::cancelBorderSync();
+    shadeActions::restoreBorderGeomOnExit();
 
     g_mWindowManualShaders.clear();
     g_mWindowRuleShaders.clear();
@@ -807,7 +799,6 @@ APICALL EXPORT void PLUGIN_EXIT() {
     if (g_pLayerFadeoutRenderBoxHook) HyprlandAPI::removeFunctionHook(PHANDLE, g_pLayerFadeoutRenderBoxHook);
     if (g_pArrangeLayersHook)         HyprlandAPI::removeFunctionHook(PHANDLE, g_pArrangeLayersHook);
     if (g_pBorderDrawHook)            HyprlandAPI::removeFunctionHook(PHANDLE, g_pBorderDrawHook);
-    if (g_pShadowHook)                HyprlandAPI::removeFunctionHook(PHANDLE, g_pShadowHook);
 
     HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "layershader");
     HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "togglelayershader");

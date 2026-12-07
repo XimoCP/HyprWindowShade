@@ -447,10 +447,15 @@ hl.plugin.HyprWindowShade.activebordershader("/home/USERNAME/.config/hypr/shader
 
 | Function | Arguments | Effect |
 |---|---|---|
-| `bordershader` | `(path\|"clear"\|"none")` | Border shader on the currently focused window. |
+| `bordershader` | `(path\|"clear"\|"none")` | Toggle a border shader on the currently focused window. |
 | `classbordershader` | `(class, path\|"clear"\|"none")` | Border shader on every window matching the class. |
 | `activebordershader` | `(path\|"clear"\|"none")` | Border shader that follows the focused window. |
 | `activewindowshader` | `(path\|"clear"\|"none")` | Window overlay that follows the focused window — the inner half of a [pair](#pairs). |
+
+Border shaders [stack](#stacking) like window shaders do: a window matched by
+all three gets the class shader, then the focus-following one, then its own
+toggle, composited in that order. `activewindowshader` joins the window stack
+above the class and rule layers and below `togglewindowshader`.
 
 Editing the shader file applies live; the plugin re-checks its timestamp and
 recompiles. A shader with a `time` uniform keeps the ring redrawing by itself,
@@ -462,8 +467,8 @@ A border shader declares what it needs in its comments:
 
 | Directive | Meaning |
 |---|---|
-| `// @border <px>` | Width of the ring the effect paints. The plugin applies `general:border_size` on activation, restores your value on clear and re-asserts it after a config reload. Gaps are never touched — the ring paints over the existing spacing. |
-| `// @padding <px>` | Extra transparent space beyond the band: the canvas grows, the layout doesn't. |
+| `// @border <px>` | Width of the ring the effect paints. While any border shader is assigned, `general:border_size` is the widest ring they declare; your own value comes back when the last one is cleared or its window closes, and is re-read after a config reload. Windows without a border shader keep drawing their native border at your width. Gaps are never touched — the ring paints over the existing spacing. The directive is read when the shader is assigned, not on hot reload. |
+| `// @padding <px>` | Extra transparent space beyond the band, in logical px: the canvas grows, the layout doesn't. |
 | `// @speed <n>` | Multiplies the seconds bound to `umbriel_time`, the way Umbriel does it. Omit it if the shader expects raw seconds. |
 
 Border shaders get Umbriel's API: `umbriel_size`, `umbriel_scale`,
@@ -479,14 +484,20 @@ window plus a window overlay over its content, driven by the same clock. The
 `activewindowshader` function is the inner half of such a pair, and the two
 travel together when the focus changes. For the two halves to agree, the
 overlay has to declare the palette uniforms and use the same
-`umbriel_palette_at()`, and its `// @speed` has to match the border's. The
-[paired-effects guide](docs/paired-effects.md) has the details and the list of
-pairs.
+`umbriel_palette_at()`, and its `// @speed` has to match the border's.
+
+Window shaders that declare them get the border's geometry too:
+`umbriel_border_hole` (always the whole window, `0, 0, 1, 1`),
+`umbriel_border_radius` and `umbriel_corner_radius` (the window's corner
+radius in logical px, the same value the border's hole uses), and
+`umbriel_palette` / `umbriel_palette_count`. `surface_size` is the same
+box the border cuts its hole out of.
 
 ### Theme palette
 
 Both the border pass and the window pass read
-`~/.config/hypr/shaders/umbriel/palette.txt` — four lines of `r g b a` in
+`$XDG_CONFIG_HOME/hypr/shaders/umbriel/palette.txt` (`~/.config/…` when
+`XDG_CONFIG_HOME` is unset) — four lines of `r g b a` in
 Umbriel's stop order (`accent_primary`, `accent_secondary`, `warning`,
 `error`). The file is re-read at start, after every config reload and on a
 hot timestamp watch, so a theme tool can rewrite it live. With no file there
@@ -496,9 +507,12 @@ is a built-in fallback palette.
 
 - Hyprland's native band can show under the effect canvas when the effect's
   art is narrower than the native border.
+- `umbriel_border_distance()` models circular corners. With a
+  `decoration:rounding_power` other than 2, Hyprland's corners are
+  squircles and the two shapes part slightly at the corners.
+- The ring is drawn without colour management, so on an HDR output its
+  colours are not converted.
 - The palette path is fixed; making it configurable would be better.
-- Pair sync at the corners depends on the rounding Hyprland reports per
-  surface.
 
 ## Layer shaders
 
@@ -1024,7 +1038,7 @@ Declare any of these in your fragment shader and the plugin will populate them e
 | `time` | `float` | seconds since plugin start (monotonic) |
 | `plugin_alpha` | `float` | `window->alphaTotal()` for the window being drawn |
 | `resolution` | `vec2` | active monitor pixel size, in the monitor's rotated orientation (1080x2560 for a 2560x1080 panel at 90°) |
-| `surface_size` | `vec2` | the drawn view's own size: the window's logical box, the layer's box, or — for a [close animation](#the-snapshot-covers-the-whole-monitor) — the monitor-sized snapshot texture it is sampling |
+| `surface_size` | `vec2` | the drawn view's own size: the window's surface box in logical px (without its border or shadow), the layer's box, or — for a [close animation](#the-snapshot-covers-the-whole-monitor) — the monitor-sized snapshot texture it is sampling |
 | `mouse` | `vec2` | pointer position in compositor coords |
 | `is_active` | `float` | 1.0 if focused, else 0.0 |
 | `is_floating` | `float` | 1.0 if floating, else 0.0 |
