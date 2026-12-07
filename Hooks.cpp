@@ -86,6 +86,11 @@ static const std::string* resolveShaderPath(const PHLWINDOW& pWindow, const PHLL
         if (auto it = g_mWindowManualShaders.find(rawWin); it != g_mWindowManualShaders.end())
             return &it->second;
 
+        // The focus-following overlay ranks right below the explicit toggle,
+        // the same place it takes in the stack.
+        if (!g_sActiveWindowShader.empty() && Desktop::focusState()->isWindowActive(pWindow))
+            return &g_sActiveWindowShader;
+
         if (auto it = g_mWindowRuleShaders.find(rawWin); it != g_mWindowRuleShaders.end()) {
             const auto& state      = it->second;
             const bool  isActive   = Desktop::focusState()->isWindowActive(pWindow);
@@ -1809,11 +1814,12 @@ Hyprutils::Memory::CWeakPointer<CShader> hkUseShader(CHyprOpenGLImpl* thisptr, H
             // driven off v_texcoord alone deforms each subsurface about its own
             // centre and tears the window apart; this is what lets a shader
             // build one field across the whole thing.
+            // The surface box, the same one surface_size reports: logicalBox()
+            // would add border and shadow extents (the whole monitor under
+            // dim_around), which is not "the window's own box".
             CBox b;
-            if (contextWindow) {
-                if (const auto lb = contextWindow->logicalBox())
-                    b = *lb;
-            }
+            if (contextWindow)
+                b = contextWindow->getWindowMainSurfaceBox();
             glUniform4f(activeEntry->windowBoxLoc, (float)b.x, (float)b.y, (float)b.w, (float)b.h);
         }
         if (activeEntry->windowRectLoc >= 0) {
@@ -2546,19 +2552,28 @@ void applyShaderRulesSafe(PHLWINDOW pWindow) {
 static void bindThemePalette(GLint countLoc, GLint paletteLoc) {
     static const float fallback[16] = {0.07f, 0.12f, 0.19f, 1.0f, 0.45f, 0.95f, 1.0f, 1.0f,
                                        0.25f, 0.70f, 0.95f, 1.0f, 0.60f, 0.92f, 1.0f, 1.0f};
+    // Nanosecond mtime plus size: a tool that truncates and rewrites the file
+    // within one second must still read as two changes.
+    struct SFileSig {
+        time_t sec  = 0;
+        long   nsec = 0;
+        off_t  size = -1;
+        bool   operator==(const SFileSig&) const = default;
+    };
     static std::chrono::steady_clock::time_point s_paletteStat{};
-    static time_t                                s_paletteMtime = 0;
+    static SFileSig                              s_paletteSig;
     const auto                                   now            = std::chrono::steady_clock::now();
     if (now - s_paletteStat > std::chrono::milliseconds(400)) {
         s_paletteStat = now;
         struct stat st {};
         if (::stat(themePalettePath().c_str(), &st) == 0) {
-            if (st.st_mtime != s_paletteMtime) {
-                s_paletteMtime = st.st_mtime;
-                loadThemePaletteFile();
+            const SFileSig sig{st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_size};
+            if (sig != s_paletteSig) {
+                s_paletteSig = sig;
+                loadThemePaletteFile(); // a malformed file falls back too
             }
         } else if (g_themePaletteLoaded) {
-            s_paletteMtime       = 0;
+            s_paletteSig         = {};
             g_themePaletteLoaded = false; // file gone: back to fallback
         }
     }
@@ -2639,8 +2654,15 @@ static void drawNativeBorder(void* thisptr, Render::CRenderContext& ctx, Hypruti
 // against each other would read as movement every frame and never settle.
 static std::map<std::pair<Desktop::View::CWindow*, Monitor::CMonitor*>, CBox> g_mLastRingDamage;
 
-void forgetBorderWindow(Desktop::View::CWindow* rawWin) {
-    std::erase_if(g_mLastRingDamage, [rawWin](const auto& kv) { return kv.first.first == rawWin; });
+void releaseBorderRings(Desktop::View::CWindow* rawWin) {
+    std::erase_if(g_mLastRingDamage, [rawWin](const auto& kv) {
+        if (rawWin && kv.first.first != rawWin)
+            return false;
+        // The canvas can reach past the decoration extents damageWindow
+        // covers; repaint where it last was so a padded glow can't linger.
+        g_pHyprRenderer->damageBox(kv.second);
+        return true;
+    });
 }
 
 void hkBorderDraw(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory::CWeakPointer<CBorderPassElement> element, const CRegion& damage) {
@@ -2778,16 +2800,18 @@ void hkBorderDraw(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory:
     // Damage only the ring, never the whole window (that would repaint its
     // content and blur every frame for a change that lives in the border).
     // The ring box is monitor-local device px; damageBox wants global logical.
-    // A `time` shader damages its ring every frame to keep animating; any
-    // canvas also damages where it was last frame when it moved, which
-    // terminates as soon as the window stops.
+    // A `time` shader damages its ring every frame to keep animating. Any
+    // canvas damages itself once when it first appears (padding beyond the
+    // window's own damage would otherwise wait for an unrelated repaint), and
+    // where it was last frame when it moved, which stops once the window does.
+    // releaseBorderRings forgets a window when its border shaders go away.
     CBox dmg = damageRing;
     dmg.scale(1.0 / scale).translate(mon->m_position).expand(2);
     auto [it, inserted] = g_mLastRingDamage.try_emplace({pWindow.get(), mon.get()}, dmg);
     const bool moved    = !inserted && it->second != dmg;
     if (moved)
         g_pHyprRenderer->damageBox(it->second);
-    if (anyTime || moved)
+    if (anyTime || moved || inserted)
         g_pHyprRenderer->damageBox(dmg);
     it->second = dmg;
 }

@@ -37,7 +37,7 @@ const std::string& themePalettePath() {
 
 // (Re)reads the palette file into g_themePalette. 4 lines of "r g b a" floats
 // in 0..1; '#' comments and blank lines skipped. Returns true when a valid
-// file was loaded (false = keep what was bound before).
+// file was loaded; a malformed file drops back to the built-in fallback.
 bool loadThemePaletteFile() {
     if (themePalettePath().empty()) return false;
     std::ifstream f(themePalettePath());
@@ -53,11 +53,11 @@ bool loadThemePaletteFile() {
             bool lineOk = true;
             for (int c = 0; c < 4; ++c)
                 if (!(ss >> pal[i * 4 + c])) { lineOk = false; break; }
-            if (!lineOk) return false; // malformed data line: keep the fallback
+            if (!lineOk) { g_themePaletteLoaded = false; return false; } // malformed: fallback
             got = true;
             break;
         }
-        if (!got) return false;
+        if (!got) { g_themePaletteLoaded = false; return false; }
     }
     for (int i = 0; i < 16; ++i) g_themePalette[i] = pal[i];
     g_themePaletteLoaded = true;
@@ -154,7 +154,8 @@ namespace shadeActions {
     // Ring width: a border shader declares what it needs (`// @border <px>`)
     // because the ring is Hyprland's own general:border_size, a global config
     // value with no per-shader equivalent. syncBorderGeom below keeps it at the
-    // widest live declaration and hands the user's value back after the last.
+    // widest live declaration (never below the user's own width) and hands the
+    // user's value back after the last.
 
     // Writes a runtime config table through the same path the user's own
     // `hyprctl dispatch 'hl.config({...})'` takes — but as a lua FUNCTION, so
@@ -191,16 +192,21 @@ namespace shadeActions {
     // Windows without a border shader keep drawing their native ring at the
     // user's width meanwhile (drawNativeBorder in Hooks.cpp).
     static void syncBorderGeom(bool force = false) {
-        const int need = neededBorderWidth();
+        int need = neededBorderWidth();
         if (need <= 0) {
             if (g_iBorderSizeOverride > 0) {
-                writeBorderSize(g_iUserBorderSize);
+                // Clear the override before writing, so nothing the write
+                // might trigger can mistake the user's value for a reset.
                 g_iBorderSizeOverride = 0;
+                writeBorderSize(g_iUserBorderSize);
             }
             return;
         }
         if (g_iBorderSizeOverride <= 0)
             g_iUserBorderSize = currentConfigInt("general:border_size");
+        // @border is what an effect NEEDS: never narrower than the user's own
+        // width, so unshaded windows keep the room their borders already take.
+        need = std::max(need, g_iUserBorderSize);
         if (force || need != g_iBorderSizeOverride) {
             g_iBorderSizeOverride = need;
             writeBorderSize(need);
@@ -225,8 +231,8 @@ namespace shadeActions {
     // still assigned — the maps are about to be cleared anyway.
     static void restoreBorderGeomOnExit() {
         if (g_iBorderSizeOverride <= 0) return;
-        writeBorderSize(g_iUserBorderSize);
         g_iBorderSizeOverride = 0;
+        writeBorderSize(g_iUserBorderSize);
     }
 
     // window.destroy can drop the last per-window assignment. The config write
@@ -259,6 +265,7 @@ namespace shadeActions {
             g_mWindowBorderShaders.erase(rawWin);
         else
             g_mWindowBorderShaders[rawWin] = path;
+        releaseBorderRings(rawWin);
         syncBorderGeom();
         g_pHyprRenderer->damageWindow(pWindow);
     }
@@ -266,6 +273,7 @@ namespace shadeActions {
     static void setClassBorderShader(const std::string& cls, const std::string& path) {
         if (path == "clear" || path == "none") g_mWindowClassBorderShaderMap.erase(cls);
         else                                   g_mWindowClassBorderShaderMap[cls] = path;
+        releaseBorderRings(nullptr);
         syncBorderGeom();
 
         for (auto& w : Desktop::windowState()->windows())
@@ -279,6 +287,7 @@ namespace shadeActions {
     static void setActiveBorderShader(const std::string& path) {
         if (path == "clear" || path == "none") g_sActiveBorderShader.clear();
         else                                   g_sActiveBorderShader = path;
+        releaseBorderRings(nullptr);
         syncBorderGeom();
         damageAllMonitors();
     }
@@ -644,8 +653,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         // or not the windows have rules. Hyprland's own focus damage covers
         // only the border band, not a window overlay or a padded canvas.
         if (!g_sActiveWindowShader.empty() || !g_sActiveBorderShader.empty()) {
-            if (auto prev = g_lastActiveWindow.lock()) g_pHyprRenderer->damageWindow(prev);
-            if (window)                                g_pHyprRenderer->damageWindow(window);
+            if (auto prev = g_lastActiveWindow.lock()) {
+                g_pHyprRenderer->damageWindow(prev);
+                releaseBorderRings(prev.get()); // its padded canvas reaches past damageWindow
+            }
+            if (window) g_pHyprRenderer->damageWindow(window);
         }
         g_lastActiveWindow = window;
     }));
@@ -696,7 +708,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         g_mWindowRuleShaders.erase(rawWin);
         if (g_mWindowBorderShaders.erase(rawWin))
             shadeActions::scheduleBorderSync(); // may have been the widest ring
-        forgetBorderWindow(rawWin);
+        releaseBorderRings(rawWin);
         g_mWindowOpenTimes.erase(rawWin);
         g_mWindowMotion.erase(rawWin);
         g_mWindowOneShots.erase(rawWin);
@@ -805,6 +817,10 @@ APICALL EXPORT void PLUGIN_EXIT() {
     HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "togglewindowshader");
     HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "classshader");
     HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "toggleclassshader");
+    HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "bordershader");
+    HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "classbordershader");
+    HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "activebordershader");
+    HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "activewindowshader");
     HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "layeropenanim");
     HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "layercloseanim");
     HyprlandAPI::removeLuaFunction(PHANDLE, "HyprWindowShade", "reloadshaders");

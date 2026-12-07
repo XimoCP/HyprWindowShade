@@ -598,8 +598,9 @@ CompiledShader*                             getOrCompileBorderShader(const std::
 int                                         declaredBorderWidth(const std::string& shaderPath);
 int                                         declaredBorderPadding(const std::string& shaderPath);
 void                                        hkGLDrawTex(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory::CWeakPointer<CTexPassElement> element, const CRegion& damage);
-// Drops the border pass's per-window damage bookkeeping (window.destroy).
-void                                        forgetBorderWindow(Desktop::View::CWindow* rawWin);
+// Damages where a window's border canvas last drew and forgets it; call when
+// its border shaders stop applying. nullptr = every window.
+void                                        releaseBorderRings(Desktop::View::CWindow* rawWin);
 void                                        hkBorderDraw(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory::CWeakPointer<CBorderPassElement> element, const CRegion& damage);
 Hyprutils::Memory::CWeakPointer<CShader>    hkUseShader(CHyprOpenGLImpl* thisptr, Hyprutils::Memory::CWeakPointer<CShader> prog);
 void                                        applyShaderRulesSafe(PHLWINDOW pWindow);
